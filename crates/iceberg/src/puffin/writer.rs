@@ -26,6 +26,15 @@ use crate::io::{FileWrite, OutputFile};
 use crate::puffin::blob::Blob;
 use crate::puffin::metadata::{BlobMetadata, FileMetadata, Flag};
 
+/// Metadata and size of a successfully finalized Puffin file.
+#[derive(Debug)]
+pub struct PuffinWriteResult {
+    /// Total size of the Puffin file, including its header and footer.
+    pub file_size_in_bytes: u64,
+    /// Metadata serialized in the Puffin file's footer.
+    pub file_metadata: FileMetadata,
+}
+
 /// Puffin writer
 pub struct PuffinWriter {
     writer: Box<dyn FileWrite>,
@@ -88,11 +97,25 @@ impl PuffinWriter {
     }
 
     /// Finalizes the Puffin file
-    pub async fn close(mut self) -> Result<()> {
+    pub async fn close(self) -> Result<()> {
+        self.close_with_metadata().await?;
+        Ok(())
+    }
+
+    /// Finalizes the Puffin file and returns its size and footer metadata.
+    ///
+    /// Returns a result only after the underlying file writer closes successfully.
+    pub async fn close_with_metadata(mut self) -> Result<PuffinWriteResult> {
         self.write_header_once().await?;
         self.write_footer().await?;
         self.writer.close().await?;
-        Ok(())
+        Ok(PuffinWriteResult {
+            file_size_in_bytes: self.num_bytes_written,
+            file_metadata: FileMetadata {
+                blobs: self.written_blobs_metadata,
+                properties: self.properties,
+            },
+        })
     }
 
     async fn write(&mut self, bytes: Bytes) -> Result<()> {
@@ -148,10 +171,11 @@ impl PuffinWriter {
 mod tests {
     use std::collections::HashMap;
 
+    use bytes::Bytes;
     use tempfile::TempDir;
 
     use crate::compression::CompressionCodec;
-    use crate::io::{FileIO, InputFile, OutputFile};
+    use crate::io::{FileIO, FileWrite, InputFile, OutputFile};
     use crate::puffin::blob::Blob;
     use crate::puffin::metadata::FileMetadata;
     use crate::puffin::reader::PuffinReader;
@@ -162,7 +186,7 @@ mod tests {
         zstd_compressed_metric_file_metadata,
     };
     use crate::puffin::writer::PuffinWriter;
-    use crate::{ErrorKind, Result};
+    use crate::{Error, ErrorKind, Result};
 
     async fn write_puffin_file(
         temp_dir: &TempDir,
@@ -192,6 +216,70 @@ mod tests {
             blobs.push(puffin_reader.blob(&blob_metadata).await.unwrap());
         }
         blobs
+    }
+
+    #[tokio::test]
+    async fn test_close_with_metadata_matches_file() {
+        for compression_codec in [CompressionCodec::None, CompressionCodec::Zstd] {
+            for blobs in [vec![], vec![blob_0()], vec![blob_0(), blob_1()]] {
+                let temp_dir = TempDir::new().unwrap();
+                let path = temp_dir.path().join("metadata.puffin");
+                let output_file = FileIO::new_with_fs()
+                    .new_output(path.to_str().unwrap())
+                    .unwrap();
+                let mut writer = PuffinWriter::new(&output_file, file_properties(), false)
+                    .await
+                    .unwrap();
+                for blob in &blobs {
+                    writer.add(blob.clone(), compression_codec).await.unwrap();
+                }
+
+                let result = writer.close_with_metadata().await.unwrap();
+                let input_file = output_file.to_input_file();
+                assert_eq!(
+                    result.file_size_in_bytes,
+                    input_file.read().await.unwrap().len() as u64
+                );
+                let reader = PuffinReader::new(input_file);
+                assert_eq!(&result.file_metadata, reader.file_metadata().await.unwrap());
+                let mut actual_blobs = Vec::new();
+                for metadata in &result.file_metadata.blobs {
+                    actual_blobs.push(reader.blob(metadata).await.unwrap());
+                }
+                assert_eq!(actual_blobs, blobs);
+            }
+        }
+    }
+
+    struct FailingCloseWriter;
+
+    #[async_trait::async_trait]
+    impl FileWrite for FailingCloseWriter {
+        async fn write(&mut self, _bytes: Bytes) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Err(Error::new(ErrorKind::Unexpected, "close failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_close_with_metadata_propagates_close_failure() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("close_failure.puffin");
+        let output_file = FileIO::new_with_fs()
+            .new_output(path.to_str().unwrap())
+            .unwrap();
+        let mut writer = PuffinWriter::new(&output_file, HashMap::new(), false)
+            .await
+            .unwrap();
+        writer.writer = Box::new(FailingCloseWriter);
+        writer.add(blob_0(), CompressionCodec::Zstd).await.unwrap();
+
+        let error = writer.close_with_metadata().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unexpected);
+        assert!(error.to_string().contains("close failed"));
     }
 
     #[tokio::test]
