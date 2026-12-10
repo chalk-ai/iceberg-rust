@@ -109,6 +109,20 @@ pub trait Catalog: Debug + Sync + Send {
 
     /// Update a table to the catalog.
     async fn update_table(&self, commit: TableCommit) -> Result<Table>;
+
+    /// Update a table with previously loaded metadata available for reuse.
+    ///
+    /// `cached_table` must contain the unmodified metadata loaded from its metadata
+    /// location. Implementations may reuse it after checking the current catalog
+    /// pointer, while still validating commit requirements and publication versions.
+    /// The default implementation performs a normal update.
+    async fn update_table_with_cached_table(
+        &self,
+        commit: TableCommit,
+        _cached_table: &Table,
+    ) -> Result<Table> {
+        self.update_table(commit).await
+    }
 }
 
 /// Common interface for all catalog builders.

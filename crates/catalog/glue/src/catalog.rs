@@ -240,6 +240,15 @@ impl GlueCatalog {
         &self,
         table: &TableIdent,
     ) -> Result<(Table, Option<String>)> {
+        self.load_table_with_version_id_and_cached_table(table, None)
+            .await
+    }
+
+    async fn load_table_with_version_id_and_cached_table(
+        &self,
+        table: &TableIdent,
+        cached_table: Option<&Table>,
+    ) -> Result<(Table, Option<String>)> {
         let db_name = validate_namespace(table.namespace())?;
         let table_name = table.name();
 
@@ -279,23 +288,35 @@ impl GlueCatalog {
         let version_id = glue_table.version_id.clone();
         let metadata_location = get_metadata_location(&glue_table.parameters)?;
 
-        let metadata = match TableMetadata::read_from(&self.file_io, &metadata_location).await {
-            Ok(metadata) => metadata,
-            // Only a confirmed missing object makes the catalog pointer defunct;
-            // a transient read or existence-check failure must keep its original error.
-            Err(error) => match self.file_io.exists(&metadata_location).await {
-                Ok(false) => {
-                    return Err(Error::new(
-                        ErrorKind::DataInvalid,
-                        format!(
-                            "metadata file {metadata_location} of table \
+        let cached_metadata = cached_table
+            .filter(|cached| {
+                cached.identifier() == table
+                    && cached.metadata_location() == Some(metadata_location.as_str())
+            })
+            .map(Table::metadata_ref);
+        // Metadata locations are immutable. The fresh Glue pointer permits reuse;
+        // its version id still fences any catalog update after this read.
+        let metadata = if let Some(metadata) = cached_metadata {
+            metadata
+        } else {
+            match TableMetadata::read_from(&self.file_io, &metadata_location).await {
+                Ok(metadata) => Arc::new(metadata),
+                // Only a confirmed missing object makes the catalog pointer defunct;
+                // a transient read or existence-check failure must keep its original error.
+                Err(error) => match self.file_io.exists(&metadata_location).await {
+                    Ok(false) => {
+                        return Err(Error::new(
+                            ErrorKind::DataInvalid,
+                            format!(
+                                "metadata file {metadata_location} of table \
                              {db_name}.{table_name} does not exist"
-                        ),
-                    )
-                    .with_source(error));
-                }
-                _ => return Err(error),
-            },
+                            ),
+                        )
+                        .with_source(error));
+                    }
+                    _ => return Err(error),
+                },
+            }
         };
 
         let table = Table::builder()
@@ -969,6 +990,18 @@ impl Catalog for GlueCatalog {
         self.update_table_with_loaded_table(current_table, current_version_id, commit)
             .await
     }
+
+    async fn update_table_with_cached_table(
+        &self,
+        commit: TableCommit,
+        cached_table: &Table,
+    ) -> Result<Table> {
+        let (current_table, current_version_id) = self
+            .load_table_with_version_id_and_cached_table(commit.identifier(), Some(cached_table))
+            .await?;
+        self.update_table_with_loaded_table(current_table, current_version_id, commit)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -977,6 +1010,7 @@ mod tests {
     use aws_config::{BehaviorVersion, Region};
     use aws_sdk_glue::config::Credentials;
     use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+    use iceberg::{TableRequirement, TableUpdate};
     use mockito::{Matcher, Server};
     use serde_json::json;
 
@@ -1020,6 +1054,254 @@ mod tests {
                     .unwrap(),
             )
             .build()
+    }
+
+    fn test_table(catalog: &GlueCatalog, warehouse: &str) -> Table {
+        let metadata = TableMetadataBuilder::from_table_creation(table_creation(warehouse))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        Table::builder()
+            .identifier(TableIdent::from_strs(["db", "rows"]).unwrap())
+            .metadata(metadata)
+            .metadata_location(MetadataLocation::new_with_table_location(warehouse).to_string())
+            .file_io(catalog.file_io())
+            .build()
+            .unwrap()
+    }
+
+    async fn mock_get_table(server: &mut Server, table: &Table, version: &str) -> mockito::Mock {
+        server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.GetTable")
+            .match_body(Matcher::PartialJson(json!({
+                "DatabaseName": "db", "Name": "rows"
+            })))
+            .with_header("content-type", "application/x-amz-json-1.1")
+            .with_body(
+                json!({"Table": {"Name": "rows", "VersionId": version, "Parameters": {
+                    "table_type": "ICEBERG",
+                    "metadata_location": table.metadata_location_result().unwrap()
+                }}})
+                .to_string(),
+            )
+            .create_async()
+            .await
+    }
+
+    fn property_commit(table: &Table, property: &str) -> TableCommit {
+        TableCommit::builder()
+            .ident(table.identifier().clone())
+            .requirements(vec![])
+            .updates(vec![TableUpdate::SetProperties {
+                updates: HashMap::from([(property.to_string(), "true".to_string())]),
+            }])
+            .build()
+    }
+
+    #[tokio::test]
+    async fn test_update_with_cached_table_reuses_metadata_and_fresh_version() {
+        let mut server = Server::new_async().await;
+        let directory = tempfile::tempdir().unwrap();
+        let warehouse = directory.path().to_str().unwrap();
+        let catalog = test_catalog(&server, warehouse);
+        let original = test_table(&catalog, warehouse);
+        let metadata_location = original.metadata_location_result().unwrap();
+        original
+            .metadata()
+            .write_to(&catalog.file_io, metadata_location)
+            .await
+            .unwrap();
+        let initial_response = mock_get_table(&mut server, &original, "6").await;
+        let loaded = catalog.load_table(original.identifier()).await.unwrap();
+        initial_response.assert_async().await;
+        initial_response.remove_async().await;
+        catalog.file_io.delete(metadata_location).await.unwrap();
+
+        let cached = Table::builder()
+            .identifier(loaded.identifier().clone())
+            .metadata(loaded.metadata_ref())
+            .metadata_location(metadata_location)
+            .file_io(FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Memory)).build())
+            .build()
+            .unwrap();
+        let current_response = mock_get_table(&mut server, &original, "7").await;
+        let update_response = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.UpdateTable")
+            .match_body(Matcher::PartialJson(json!({
+                "VersionId": "7",
+                "TableInput": {"Parameters": {"previous_metadata_location": metadata_location}}
+            })))
+            .with_header("content-type", "application/x-amz-json-1.1")
+            .with_body("{}")
+            .create_async()
+            .await;
+
+        let updated = catalog
+            .update_table_with_cached_table(property_commit(&cached, "warm"), &cached)
+            .await
+            .unwrap();
+        let persisted = TableMetadata::read_from(
+            &catalog.file_io,
+            updated.metadata_location_result().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(&persisted, updated.metadata());
+        assert_eq!(persisted.properties().get("warm").unwrap(), "true");
+        assert!(!catalog.file_io.exists(metadata_location).await.unwrap());
+        current_response.assert_async().await;
+        update_response.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_with_cached_table_loads_changed_metadata() {
+        let mut server = Server::new_async().await;
+        let directory = tempfile::tempdir().unwrap();
+        let warehouse = directory.path().to_str().unwrap();
+        let catalog = test_catalog(&server, warehouse);
+        let cached = test_table(&catalog, warehouse);
+        let current = property_commit(&cached, "concurrent")
+            .apply(cached.clone())
+            .unwrap();
+        let current_location = current.metadata_location_result().unwrap();
+        current
+            .metadata()
+            .write_to(&catalog.file_io, current_location)
+            .await
+            .unwrap();
+        let current_response = mock_get_table(&mut server, &current, "8").await;
+        let update_response = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.UpdateTable")
+            .match_body(Matcher::PartialJson(json!({
+                "VersionId": "8",
+                "TableInput": {"Parameters": {"previous_metadata_location": current_location}}
+            })))
+            .with_header("content-type", "application/x-amz-json-1.1")
+            .with_body("{}")
+            .create_async()
+            .await;
+
+        let updated = catalog
+            .update_table_with_cached_table(property_commit(&cached, "ours"), &cached)
+            .await
+            .unwrap();
+        assert_eq!(updated.metadata().uuid(), current.metadata().uuid());
+        for property in ["concurrent", "ours"] {
+            assert_eq!(
+                updated.metadata().properties().get(property).unwrap(),
+                "true"
+            );
+        }
+        current_response.assert_async().await;
+        update_response.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_with_cached_table_does_not_reuse_wrong_identifier() {
+        let mut server = Server::new_async().await;
+        let directory = tempfile::tempdir().unwrap();
+        let warehouse = directory.path().to_str().unwrap();
+        let catalog = test_catalog(&server, warehouse);
+        let current = test_table(&catalog, warehouse);
+        let cached = Table::builder()
+            .identifier(TableIdent::from_strs(["other_db", "rows"]).unwrap())
+            .metadata(current.metadata_ref())
+            .metadata_location(current.metadata_location_result().unwrap())
+            .file_io(catalog.file_io())
+            .build()
+            .unwrap();
+        let current_response = mock_get_table(&mut server, &current, "8").await;
+        let update_response = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.UpdateTable")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let error = catalog
+            .update_table_with_cached_table(property_commit(&current, "ours"), &cached)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(error.message().contains("does not exist"));
+        current_response.assert_async().await;
+        update_response.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_with_cached_table_preserves_version_conflicts() {
+        let mut server = Server::new_async().await;
+        let directory = tempfile::tempdir().unwrap();
+        let warehouse = directory.path().to_str().unwrap();
+        let catalog = test_catalog(&server, warehouse);
+        let cached = test_table(&catalog, warehouse);
+        let current_response = mock_get_table(&mut server, &cached, "8").await;
+        let update_response = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.UpdateTable")
+            .match_body(Matcher::PartialJson(json!({"VersionId": "8"})))
+            .with_status(400)
+            .with_header("content-type", "application/x-amz-json-1.1")
+            .with_body(
+                json!({"__type": "ConcurrentModificationException", "Message": "conflict"})
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let error = catalog
+            .update_table_with_cached_table(property_commit(&cached, "ours"), &cached)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(error.retryable());
+        current_response.assert_async().await;
+        update_response.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_with_cached_table_checks_requirements_after_pointer_change() {
+        let mut server = Server::new_async().await;
+        let directory = tempfile::tempdir().unwrap();
+        let warehouse = directory.path().to_str().unwrap();
+        let catalog = test_catalog(&server, warehouse);
+        let cached = test_table(&catalog, warehouse);
+        let current = test_table(&catalog, warehouse);
+        current
+            .metadata()
+            .write_to(
+                &catalog.file_io,
+                current.metadata_location_result().unwrap(),
+            )
+            .await
+            .unwrap();
+        let current_response = mock_get_table(&mut server, &current, "8").await;
+        let update_response = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.UpdateTable")
+            .expect(0)
+            .create_async()
+            .await;
+        let commit = TableCommit::builder()
+            .ident(cached.identifier().clone())
+            .requirements(vec![TableRequirement::UuidMatch {
+                uuid: cached.metadata().uuid(),
+            }])
+            .updates(vec![])
+            .build();
+
+        let error = catalog
+            .update_table_with_cached_table(commit, &cached)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(error.retryable());
+        current_response.assert_async().await;
+        update_response.assert_async().await;
     }
 
     #[tokio::test]
